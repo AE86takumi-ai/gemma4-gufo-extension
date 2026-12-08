@@ -1,5 +1,6 @@
 #include "hip/kernels.hpp"
 
+#include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -175,6 +176,71 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+__device__ inline float GeluTanh(float x) {
+  constexpr float kSqrt2OverPi = 0.7978845608028654F;
+  constexpr float kCoefA = 0.044715F;
+  return 0.5F * x * (1.0F + tanhf(kSqrt2OverPi * x * (1.0F + kCoefA * x * x)));
+}
+
+__global__ void GeluMulSliceKernel(float* gated, const float* ple,
+                                   std::uint32_t ple_total,
+                                   std::uint32_t ple_dim, std::uint32_t off,
+                                   std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (i < n) {
+    const std::size_t t = i / ple_dim;
+    const std::size_t c = i % ple_dim;
+    gated[i] = GeluTanh(gated[i]) * ple[t * ple_total + off + c];
+  }
+}
+
+__global__ void PleResKernel(float* x, const float* p, const float* w,
+                             float eps, float out_scale, std::uint32_t cols) {
+  __shared__ float scratch[kWaves];
+  const std::size_t off = static_cast<std::size_t>(blockIdx.x) * cols;
+  float ss = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < cols; i += kThreads) {
+    ss += p[off + i] * p[off + i];
+  }
+  const float r = RmsScale(BlockSum(ss, scratch), cols, eps);
+  for (std::uint32_t i = threadIdx.x; i < cols; i += kThreads) {
+    x[off + i] = (x[off + i] + p[off + i] * r * w[i]) * out_scale;
+  }
+}
+
+__global__ void NarrowBF16Kernel(const float* __restrict__ x,
+                                 hip_bfloat16* __restrict__ out,
+                                 std::size_t n) {
+  const std::size_t i =
+      static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
+  if (i < n) {
+    out[i] = static_cast<hip_bfloat16>(x[i]);
+  }
+}
+
+__global__ void PleMixKernel(float* ple, const hip_bfloat16* projected,
+                             const float* proj_norm, float proj_eps,
+                             std::uint32_t ple_total, std::uint32_t ple_dim) {
+  __shared__ float scratch[kWaves];
+  const std::uint32_t slices = ple_total / ple_dim;
+  const std::uint32_t t = blockIdx.x / slices;
+  const std::uint32_t s = blockIdx.x % slices;
+  const hip_bfloat16* row =
+      projected + static_cast<std::size_t>(t) * ple_total + s * ple_dim;
+  float ss = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < ple_dim; i += kThreads) {
+    const float v = static_cast<float>(row[i]);
+    ss += v * v;
+  }
+  const float scale =
+      RmsScale(BlockSum(ss, scratch), ple_dim, proj_eps) * 0.7071067811865475F;
+  float* slice = ple + static_cast<std::size_t>(t) * ple_total + s * ple_dim;
+  for (std::uint32_t i = threadIdx.x; i < ple_dim; i += kThreads) {
+    slice[i] += static_cast<float>(row[i]) * scale * proj_norm[i];
+  }
+}
+
 /// Elements of a row each thread keeps in registers across the passes of the
 /// fused residual norms: element i of thread t is t + i * kBlock, the order
 /// of every strided loop here. Rows of up to kRowElements values.
@@ -316,7 +382,7 @@ __global__ void __launch_bounds__(kBlock)
                               float scale, float* x, const float* next_norm,
                               float* h, std::uint32_t dim, float eps, void* q8,
                               std::uint32_t rows, __half* h_half,
-                              WmmaPackOut pack) {
+                              WmmaPackOut pack, const float* ple) {
   constexpr std::uint32_t kRegs = RowRegisters<kBlock>();
   __shared__ float scratch[kBlock / kWave];
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * dim;
@@ -340,7 +406,9 @@ __global__ void __launch_bounds__(kBlock)
   for (std::uint32_t j = 0; j < kRegs; ++j) {
     const std::uint32_t i = threadIdx.x + j * kBlock;
     if (i < dim) {
-      xv[j] = (xv[j] + fv[j] * r * post_norm[i]) * scale;
+      xv[j] = (xv[j] + fv[j] * r * post_norm[i] +
+               (ple != nullptr ? ple[base + i] : 0.0F)) *
+              scale;
       x[base + i] = xv[j];
       ss2 += xv[j] * xv[j];
     }
@@ -1589,10 +1657,29 @@ void LaunchAttention(const AttentionArgs& a, hipStream_t stream) {
     }
     return;
   }
-  // Gemma 4 groups 2 query heads per KV head at hd256, 8 at hd512.
+  // Gemma 4 groups 2 query heads per KV head at hd256 and 8 at hd512 for
+  // the 31B/26B. E4B uses 4 query heads per KV head at both widths; its
+  // one-row and batched decode take the same split kernel with that group.
   constexpr std::uint32_t kGroup = D == 256 ? 2 : 8;
+  if (a.heads == a.kv_heads * 4) {
+    LaunchSplitAttention<D, 4>(a, stream);
+    return;
+  }
   if (a.heads != a.kv_heads * kGroup) {
-    throw std::invalid_argument("split attention head grouping unsupported");
+    if (a.rope_pairs != 0) {
+      throw std::invalid_argument("derived keys need the split attention path");
+    }
+    if (a.out == nullptr) {
+      throw std::invalid_argument("this attention needs its FP32 output");
+    }
+    AttentionKernel<D><<<dim3(1, a.heads, a.rows), kThreads, 0, stream>>>(a);
+    if (a.out_half != nullptr) {
+      const std::size_t count = std::size_t{a.rows} * a.heads * D;
+      NarrowKernel<<<static_cast<unsigned>((count + kThreads - 1) / kThreads),
+                     kThreads, 0, stream>>>(
+          a.out, static_cast<__half*>(a.out_half), count);
+    }
+    return;
   }
   LaunchSplitAttention<D, kGroup>(a, stream);
 }
@@ -1756,6 +1843,33 @@ unsigned Blocks(std::size_t count) {
 
 }  // namespace
 
+void NarrowBF16(const float* x, void* out, std::size_t n, hipStream_t stream) {
+  NarrowBF16Kernel<<<Blocks(n), kThreads, 0, stream>>>(
+      x, static_cast<hip_bfloat16*>(out), n);
+}
+
+void GeluMulSlice(float* gated, const float* ple, std::uint32_t ple_total,
+                  std::uint32_t ple_dim, std::uint32_t offset, std::size_t n,
+                  hipStream_t stream) {
+  GeluMulSliceKernel<<<Blocks(n), kThreads, 0, stream>>>(gated, ple, ple_total,
+                                                         ple_dim, offset, n);
+}
+
+void PleRes(float* x, const float* p, const float* weight, float eps,
+            float out_scale, std::uint32_t rows, std::uint32_t cols,
+            hipStream_t stream) {
+  PleResKernel<<<rows, kThreads, 0, stream>>>(x, p, weight, eps, out_scale,
+                                              cols);
+}
+
+void PleMix(float* ple, const void* projected, const float* proj_norm,
+            float proj_eps, std::uint32_t rows, std::uint32_t ple_total,
+            std::uint32_t ple_dim, hipStream_t stream) {
+  PleMixKernel<<<rows*(ple_total / ple_dim), kThreads, 0, stream>>>(
+      ple, static_cast<const hip_bfloat16*>(projected), proj_norm, proj_eps,
+      ple_total, ple_dim);
+}
+
 void ScaleRmsNorm(float* x, float scale, const float* weight, float* h,
                   std::uint32_t rows, std::uint32_t dim, float eps,
                   hipStream_t stream) {
@@ -1879,6 +1993,15 @@ void PostFeedForwardNorm(const float* f, const float* post_norm, float scale,
                          std::uint32_t rows, std::uint32_t dim, float eps,
                          hipStream_t stream, void* q8, void* h_half,
                          const WmmaPackOut& pack) {
+  PostFeedForwardNorm(f, post_norm, scale, x, next_norm, h, rows, dim, eps,
+                      stream, q8, h_half, pack, nullptr);
+}
+
+void PostFeedForwardNorm(const float* f, const float* post_norm, float scale,
+                         float* x, const float* next_norm, float* h,
+                         std::uint32_t rows, std::uint32_t dim, float eps,
+                         hipStream_t stream, void* q8, void* h_half,
+                         const WmmaPackOut& pack, const float* ple) {
   if (dim > kRowElements) {
     throw std::invalid_argument("PostFeedForwardNorm row is too wide");
   }
@@ -1887,7 +2010,7 @@ void PostFeedForwardNorm(const float* f, const float* post_norm, float scale,
     PostFeedForwardNormKernel<kWideNormThreads>
         <<<rows, kWideNormThreads, pack.hi != nullptr ? dim * sizeof(float) : 0,
            stream>>>(f, post_norm, scale, x, next_norm, h, dim, eps, q8, rows,
-                     hh, pack);
+                     hh, pack, ple);
     return;
   }
   if (pack.hi != nullptr) {
@@ -1895,7 +2018,8 @@ void PostFeedForwardNorm(const float* f, const float* post_norm, float scale,
   }
   PostFeedForwardNormKernel<kThreads>
       <<<q8 != nullptr ? Q8Rows(rows) : rows, kThreads, 0, stream>>>(
-          f, post_norm, scale, x, next_norm, h, dim, eps, q8, rows, hh, pack);
+          f, post_norm, scale, x, next_norm, h, dim, eps, q8, rows, hh, pack,
+          ple);
 }
 
 void GeGluQuantize(const float* gate, const float* up, void* q8,

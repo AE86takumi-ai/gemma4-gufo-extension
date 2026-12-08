@@ -1,0 +1,59 @@
+# Nemotron 3.5 Bolt E4B quality
+
+## Retained
+
+- The shared Gemma 4 tokenizer is byte-exact against llama.cpp on the Unsloth
+  UD-Q4_K_XL vocabulary: 25 text cases, 238 ids
+  (`gemma4.e4b_tokenizer_goldens`).
+- The chat prompt encoder reproduces the pinned
+  `tokenizer.chat_template` SHA-256 recorded in `e4b/chat_template.hpp`: 20
+  reference renders covering thinking on/off, tool declarations and calls,
+  response resolution and assistant continuation
+  (`gemma4.e4b_chat_template`).
+- The reference tensor map accepts the pinned artifact and rejects other
+  `gemma4` shapes (`gemma4.e4b_weights`, `gemma4.e4b_artifact`).
+- The shared executor matches the scalar CPU oracle on the same 20-token
+  history: logit cosine 1.00000 and 5/5 top-5 overlap, with the sliding KV
+  ring, PLE branch and shared-tail pruning active
+  (`gemma4.shared_e4b_forward`).
+- The serving batch primitive matches serial greedy tokens before and after a
+  sliding-ring wrap, as lanes finish, and after a snapshot round-trip
+  (`gemma4.batched_decode`).
+- Root dense, attention, MoE and projection operator tests pass after the
+  shared quant-row and tensor-map changes.
+- Thinking-off first-token HTTP distributions match llama-server `8b8662c3`
+  on 5/5 chat prompts: identical top-1, 5/5 top-5 overlap, and top-two margins
+  within 0.28 nats.
+- Teacher-forced logits against llama.cpp `aa16847d` agree on top-1 at all
+  16 matched positions per depth (2,022 and 11,920 prompt tokens). Mean and
+  maximum full-vocabulary KL (llama.cpp‖Gufo) are 0.00075/0.00347 nats at 2K
+  and 0.00213/0.01209 nats at 12K. Both engines see the same prompt and
+  continuation IDs; this comparison does not assume identical free-running
+  text across engines.
+
+The quality control uses `/v1/chat/completions` with thinking off. This is a
+text-only model: a bare `/v1/completions` prompt does not carry the chat
+template's BOS and is not a quality control.
+
+To check full HTTP token parity at both depths on the pinned artifact:
+
+```sh
+for depth in 2k 12k; do
+  python3 tools/e4b_http_check.py --gufo "$GUFO" --model "$GUFO_GEMMA4_GGUF" \
+    --depth "$depth"
+done
+```
+
+This compares token pieces and their bytes against serial requests and
+requires the server to report a physical batch width of four.
+
+## Shared-engine regressions
+
+The 26B-A4B, 31B and 31B QAT UD-Q4_K_XL artifacts pass `gemma4.artifact`,
+`gemma4.target` and `gemma4.continuation`. Their single-request HTTP
+completions, prompt counts and generated counts match the upstream
+extension at 2,026 and 11,924 prompt tokens with 128 generated tokens.
+No prefill or decode phase exceeded the regression threshold (5% and 10 ms).
+The control uses extension `e43fd9d`: upstream `a71716a` with build
+compatibility for the same Gufo host revision. These are text-only
+autoregressive checks, with no drafter or projector attached.

@@ -324,6 +324,11 @@ private:
   float* act_{nullptr};  ///< GeGLU rows of a fused gate/up projection
   float* hsel_{nullptr};
   float* logits_{nullptr};
+  float* ple_{nullptr};
+  void* ple_bf16_{nullptr};
+  void* ple_x_bf16_{nullptr};
+  float* ple_gate_{nullptr};
+  float* ple_hidden_{nullptr};
   float* partials_{nullptr};
   void* q8_{nullptr};
   /// Activation pack and partial sums of the WMMA projections.

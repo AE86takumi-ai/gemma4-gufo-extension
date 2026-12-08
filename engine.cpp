@@ -226,19 +226,24 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   m->reader_ = std::move(reader);
-  // Prompts render with the built-in template whatever the GGUF carries, so
-  // fine-tunes shipping another revision of the Gemma 4 template still load.
-  if (!ChatTemplate::ValidateGgufTemplate(*m->reader_, &error)) {
-    server::Logger::Warn(
-        "gemma4", error + "; rendering prompts with the built-in " +
-                      std::string(ChatTemplate::TemplateId()) + " template");
-  }
   auto weights = ModelWeights::Bind(*m->reader_, &error);
   if (!weights) {
     Fail(error_msg, error);
     return nullptr;
   }
   m->weights_ = std::make_unique<ModelWeights>(std::move(*weights));
+  const bool nemotron = m->weights_->config.HasPle();
+  if (!ChatTemplate::ValidateGgufTemplate(*m->reader_, &error, nemotron)) {
+    if (nemotron) {
+      Fail(error_msg, error);
+      return nullptr;
+    }
+    // Keep loading existing Gemma 4 fine-tunes with the built-in template.
+    server::Logger::Warn(
+        "gemma4",
+        error +
+            "; rendering prompts with the built-in Unsloth Gemma 4 template");
+  }
   // 0 asks for the model's native context, as `gufo serve --context 0`.
   if (m->options_.max_context == 0) {
     m->options_.max_context = m->weights_->config.context_length;
@@ -258,6 +263,10 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   if (!options.mtp_model_path.empty()) {
+    if (m->weights_->config.HasPle()) {
+      Fail(error_msg, "Nemotron 3.5 Bolt E4B does not support MTP");
+      return nullptr;
+    }
     if (options.draft_tokens == 0 ||
         options.draft_tokens > rocm::kMaxDraftTokens) {
       Fail(error_msg, "gemma4 draft tokens must be 1.." +
@@ -2068,6 +2077,9 @@ BlockLayout LayoutOf(const Config& c,
                      const std::vector<std::uint32_t>& key_widths) {
   BlockLayout layout;
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      continue;
+    }
     const bool sliding = c.IsSliding(l);
     std::uint64_t& bytes = sliding ? layout.sliding_bytes : layout.global_bytes;
     layout.k_at.push_back(bytes);
@@ -2103,6 +2115,9 @@ std::uint64_t VisitBody(const Config& c,
                         std::uint32_t ring, const Visit& visit) {
   std::uint64_t rest = 0;
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      continue;
+    }
     const bool sliding = c.IsSliding(l);
     const std::uint32_t block_rows = BlockRows(sliding);
     const std::uint32_t blocked_begin =
@@ -2284,6 +2299,9 @@ std::uint64_t Session::SnapshotBytes() const {
                         images_.size() * kImageRecordBytes;
   const auto& key_widths = model_->executor_->key_widths();
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      continue;
+    }
     bytes += std::uint64_t{n - FirstLiveRow(c, l, n)} *
              (key_widths[l] + c.KvDim(l)) * 2;
   }
@@ -2599,6 +2617,9 @@ bool Session::RestoreSnapshot(std::span<const std::uint8_t> payload,
     }
   };
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      continue;
+    }
     const std::uint32_t first = FirstLiveRow(c, l, n);
     copy_rows(cache_->k[l], l, first, model_->executor_->key_widths()[l]);
     copy_rows(cache_->v[l], l, first, c.KvDim(l));

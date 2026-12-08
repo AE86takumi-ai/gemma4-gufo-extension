@@ -13,8 +13,8 @@ namespace gufo::models::gemma4 {
 /// MTP drafter. Every value is read from the file; the checks only bound what
 /// this runtime implements: text layers with interleaved sliding-window and
 /// global attention, either dense or with routed experts beside the dense
-/// MLP in every layer (26B-A4B), no per-layer embeddings and no KV sharing
-/// inside the target.
+/// MLP in every layer (26B-A4B), per-layer embeddings (E4B), and target
+/// layers that read an earlier layer's KV cache (E4B).
 /// Routed experts per token and experts per layer the kernels support.
 inline constexpr std::uint32_t kMaxExpertsUsed = 8;
 inline constexpr std::uint32_t kMaxExperts = 256;
@@ -39,6 +39,13 @@ struct Config {
   std::uint32_t sliding_window{0};    ///< 1024 keys, including the query.
   float final_logit_softcap{0.0F};    ///< 30; zero disables the cap.
 
+  /// Per-layer embeddings (E4B): zero means the target has none.
+  std::uint32_t ple_dim{0};
+  /// Per layer, the layer whose KV cache it reads. Layers past the own-KV
+  /// prefix point at the last earlier layer of the same attention kind.
+  /// Empty means every layer owns its cache (31B and 26B-A4B).
+  std::vector<std::uint32_t> kv_source;
+
   // Mixture of experts (26B-A4B); zero experts means a dense target.
   std::uint32_t num_experts{0};      ///< 128
   std::uint32_t experts_used{0};     ///< 8 routed experts per token.
@@ -49,6 +56,26 @@ struct Config {
   std::uint32_t shared_kv_layers{0};    ///< Draft layers reading target KV.
 
   [[nodiscard]] bool HasExperts() const noexcept { return num_experts != 0; }
+  [[nodiscard]] bool HasPle() const noexcept { return ple_dim != 0; }
+  [[nodiscard]] std::uint32_t PleTotal() const noexcept {
+    return ple_dim * num_layers;
+  }
+  /// First layer that reads another layer's KV; `num_layers` when every
+  /// layer owns its cache.
+  [[nodiscard]] std::uint32_t KvFromStart() const noexcept {
+    for (std::uint32_t l = 0; l < num_layers; ++l) {
+      if (!HasOwnKv(l)) {
+        return l;
+      }
+    }
+    return num_layers;
+  }
+  [[nodiscard]] bool HasOwnKv(std::uint32_t layer) const noexcept {
+    return kv_source.empty() || kv_source[layer] == layer;
+  }
+  [[nodiscard]] std::uint32_t KvSource(std::uint32_t layer) const noexcept {
+    return kv_source.empty() ? layer : kv_source[layer];
+  }
   [[nodiscard]] bool IsSliding(std::uint32_t layer) const noexcept {
     return sliding[layer] != 0;
   }

@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include <limits>
 #include <string>
 
 #include "tests/check.hpp"
@@ -124,12 +125,10 @@ void CheckRejections() {
   reject("gemma4.attention.key_length_swa", std::uint32_t{48},
          "head dimension not a multiple of 64");
   reject("gemma4.rope.dimension_count", std::uint32_t{64}, "partial rope");
-  reject("gemma4.embedding_length_per_layer_input", std::uint32_t{256},
-         "per-layer embeddings");
-  reject("gemma4.attention.shared_kv_layers", std::uint32_t{1},
-         "KV-shared target layers");
   reject("gemma4.attention.sliding_window", std::uint32_t{0}, "zero window");
   reject("gemma4.rope.freq_base", -1.0F, "negative rope base");
+  reject("gemma4.attention.shared_kv_layers",
+         std::numeric_limits<std::uint32_t>::max(), "overflowing KV tail");
   for (const char* key :
        {"gemma4.block_count", "gemma4.attention.head_count_kv",
         "gemma4.attention.sliding_window_pattern",
@@ -145,6 +144,23 @@ void CheckRejections() {
   const auto c = Parse(scalar);
   Require(c && c->kv_heads[0] == 1 && c->kv_heads[1] == 1,
           "scalar KV head count");
+}
+
+void CheckSharedKv() {
+  Metadata shared = TargetMetadata();
+  shared["gemma4.block_count"] = std::uint32_t{4};
+  shared["gemma4.attention.shared_kv_layers"] = std::uint32_t{2};
+  shared["gemma4.embedding_length_per_layer_input"] = std::uint32_t{8};
+  shared["gemma4.attention.head_count_kv"] = I32Array{{2, 1, 2, 1}};
+  shared["gemma4.attention.sliding_window_pattern"] =
+      BoolArray{{true, false, true, false}};
+  const auto c = Parse(shared);
+  Require(c && c->HasPle() && c->PleTotal() == 32 && c->KvFromStart() == 2 &&
+              c->KvSource(2) == 0 && c->KvSource(3) == 1,
+          "shared target KV provenance");
+  shared["gemma4.attention.head_count_kv"] = I32Array{{2, 1, 1, 1}};
+  Require(!Parse(shared),
+          "shared target layer with a mismatched KV head count");
 }
 
 /// The miniature with routed experts beside the dense MLP (26B-A4B).
@@ -363,6 +379,7 @@ int main() {
   return gemma4_test::Run([] {
     CheckTarget();
     CheckRejections();
+    CheckSharedKv();
     CheckExpertConfig();
     CheckWeights();
     CheckExpertWeights();

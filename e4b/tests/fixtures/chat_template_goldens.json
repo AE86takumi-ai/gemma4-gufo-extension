@@ -1,0 +1,533 @@
+{
+  "version": 1,
+  "source": "jinja2 reference render of the pinned GGUF tokenizer.chat_template (unsloth NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF UD-Q4_K_XL) with the transformers environment flags trim_blocks=True, lstrip_blocks=True and bos_token=\"<bos>\"",
+  "template_sha256": "35b7d0641b6fb4ee41c3bc623e85bdb7d583c40f6ae9f24514ae58a9d57119f3",
+  "cases": [
+    {
+      "id": "user_generation_prompt",
+      "expected": "<bos><|turn>user\nHello!<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "user_generation_prompt_thinking",
+      "expected": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHello!<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Hello!"
+        }
+      ],
+      "add_generation_prompt": true,
+      "enable_thinking": true
+    },
+    {
+      "id": "system_user",
+      "expected": "<bos><|turn>system\nBe terse.<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Be terse."
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "developer_role",
+      "expected": "<bos><|turn>system\nDev rules<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "developer",
+          "content": "Dev rules"
+        },
+        {
+          "role": "user",
+          "content": "Hi"
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "system_content_whitespace_trim",
+      "expected": "<bos><|turn>system\npadded  system<turn|>\n<|turn>user\nkeep  user<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "system",
+          "content": "  padded  system  "
+        },
+        {
+          "role": "user",
+          "content": "  keep  user  "
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "assistant_reasoning_turn",
+      "expected": "<bos><|turn>user\n2+2?<turn|>\n<|turn>model\n<|channel>thought\nadding two numbers\n<channel|>4<turn|>\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "2+2?"
+        },
+        {
+          "role": "assistant",
+          "content": "4",
+          "reasoning_content": "adding two numbers"
+        }
+      ],
+      "add_generation_prompt": false
+    },
+    {
+      "id": "assistant_reasoning_preserve_mid_history",
+      "expected": "<bos><|turn>user\na<turn|>\n<|turn>model\n<|channel>thought\nthink b\n<channel|>b<|tool_call>call:noop{}<tool_call|><|tool_response>response:noop{value:<|\"|>ok<|\"|>}<tool_response|><turn|>\n<|turn>user\nc<turn|>\n<|turn>model\n<|channel>thought\nthink d\n<channel|>d<turn|>\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "a"
+        },
+        {
+          "role": "assistant",
+          "content": "b",
+          "reasoning_content": "think b",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "noop",
+                "arguments": {}
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "name": "noop",
+          "content": "ok"
+        },
+        {
+          "role": "user",
+          "content": "c"
+        },
+        {
+          "role": "assistant",
+          "content": "d",
+          "reasoning_content": "think d"
+        }
+      ],
+      "preserve_thinking": true,
+      "add_generation_prompt": false
+    },
+    {
+      "id": "assistant_channel_markup_stripped",
+      "expected": "<bos><|turn>user\nx<turn|>\n<|turn>model\nvisiblemore<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        },
+        {
+          "role": "assistant",
+          "content": "visible<|channel>thought\nhidden\n<channel|>more"
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "tool_declaration",
+      "expected": "<bos><|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Get current weather for a city<|\"|>,parameters:{properties:{city:{description:<|\"|>City name<|\"|>,type:<|\"|>STRING<|\"|>},days:{description:<|\"|>Forecast days<|\"|>,type:<|\"|>INTEGER<|\"|>},units:{enum:[<|\"|>celsius<|\"|>,<|\"|>fahrenheit<|\"|>],type:<|\"|>STRING<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get current weather for a city",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "City name"
+                },
+                "units": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                },
+                "days": {
+                  "type": "integer",
+                  "description": "Forecast days"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "tool_declaration_nested",
+      "expected": "<bos><|turn>system\n<|think|>\n<|tool>declaration:search_books{description:<|\"|>Search the library<|\"|>,parameters:{properties:{filters:{nullable:true,properties:{author:{type:<|\"|>STRING<|\"|>},tags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>}},required:[<|\"|>author<|\"|>],type:<|\"|>OBJECT<|\"|>},limit:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>filters<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nFind books<turn|>\n<|turn>model\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Find books"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_books",
+            "description": "Search the library",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "filters": {
+                  "type": "object",
+                  "properties": {
+                    "author": {
+                      "type": "string"
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "author"
+                  ],
+                  "nullable": true
+                },
+                "limit": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "filters"
+              ]
+            }
+          }
+        }
+      ],
+      "add_generation_prompt": true,
+      "enable_thinking": true
+    },
+    {
+      "id": "tool_call_and_response",
+      "expected": "<bos><|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,days:2,units:<|\"|>celsius<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21.5, \"desc\": \"Sunny\"}<|\"|>}<tool_response|>",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather in Paris?"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Paris",
+                  "units": "celsius",
+                  "days": 2
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "{\"temp\": 21.5, \"desc\": \"Sunny\"}"
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "tool_call_with_preamble_content",
+      "expected": "<bos><|turn>user\nWeather?<turn|>\n<|turn>model\nLet me check.<|tool_call>call:get_weather{city:<|\"|>Oslo<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>rain<|\"|>}<tool_response|>Rain in Oslo.<turn|>\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Weather?"
+        },
+        {
+          "role": "assistant",
+          "content": "Let me check.",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Oslo"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "rain"
+        },
+        {
+          "role": "assistant",
+          "content": "Rain in Oslo."
+        }
+      ],
+      "add_generation_prompt": false
+    },
+    {
+      "id": "tool_response_empty_content",
+      "expected": "<bos><|turn>user\ngo<turn|>\n<|turn>model\n<|tool_call>call:noop{}<tool_call|><|tool_response>response:noop{value:<|\"|><|\"|>}<tool_response|>",
+      "messages": [
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "noop",
+                "arguments": {}
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": ""
+        }
+      ],
+      "add_generation_prompt": true
+    },
+    {
+      "id": "consecutive_assistants_continuation",
+      "expected": "<bos><|turn>user\ngo<turn|>\n<|turn>model\npart onepart two<turn|>\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": "part one"
+        },
+        {
+          "role": "assistant",
+          "content": "part two"
+        }
+      ],
+      "add_generation_prompt": false
+    },
+    {
+      "id": "thinking_off_suffix_ablation",
+      "expected": "<bos><|turn>user\ngo<turn|>\n<|turn>model\n<|tool_call>call:noop{}<tool_call|><|tool_response>response:noop{value:<|\"|>done<|\"|>}<tool_response|>",
+      "messages": [
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "noop",
+                "arguments": {}
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "done"
+        }
+      ],
+      "add_generation_prompt": true,
+      "enable_thinking": false
+    },
+    {
+      "id": "thinking_on_suffix_channel",
+      "expected": "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\ngo<turn|>\n<|turn>model\n<|tool_call>call:noop{}<tool_call|><|tool_response>response:noop{value:<|\"|>done<|\"|>}<tool_response|><|channel>thought\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "noop",
+                "arguments": {}
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "done"
+        }
+      ],
+      "add_generation_prompt": true,
+      "enable_thinking": true
+    },
+    {
+      "id": "string_arguments_raises",
+      "expect_error": true,
+      "messages": [
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": "{\"a\": 1}"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "arguments_nested_values",
+      "expected": "<bos><|turn>user\ngo<turn|>\n<|turn>model\n<|tool_call>call:f{list:[1,2.5,<|\"|>s<|\"|>,false],nested:{a:null,b:true},num:3}<tool_call|><|tool_response>response:f{value:<|\"|>r<|\"|>}<tool_response|>",
+      "messages": [
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": {
+                  "nested": {
+                    "b": true,
+                    "a": null
+                  },
+                  "list": [
+                    1,
+                    2.5,
+                    "s",
+                    false
+                  ],
+                  "num": 3
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "r"
+        }
+      ],
+      "add_generation_prompt": false
+    },
+    {
+      "id": "no_generation_prompt_plain",
+      "expected": "<bos><|turn>user\none<turn|>\n<|turn>model\ntwo<turn|>\n",
+      "messages": [
+        {
+          "role": "user",
+          "content": "one"
+        },
+        {
+          "role": "assistant",
+          "content": "two"
+        }
+      ],
+      "add_generation_prompt": false
+    },
+    {
+      "id": "assistant_arguments_none",
+      "expected": "<bos><|turn>user\ngo<turn|>\n<|turn>model\n<|tool_call>call:f{}<tool_call|><|tool_response>response:f{value:<|\"|>r<|\"|>}<tool_response|>",
+      "messages": [
+        {
+          "role": "user",
+          "content": "go"
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": null
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "r"
+        }
+      ],
+      "add_generation_prompt": false
+    }
+  ]
+}

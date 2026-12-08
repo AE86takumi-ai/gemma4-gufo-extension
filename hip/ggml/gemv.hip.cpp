@@ -16,6 +16,7 @@
 #include <limits>
 
 #include "hip/ggml/gemm.hpp"
+#include "hip/ggml/quant_layout.hpp"
 
 namespace gufo::models::gemma4::ggml {
 
@@ -189,7 +190,7 @@ void LaunchGEMV(const void* A, core::GgmlType a_type, const float* x, float* y,
     case core::GgmlType::kQ4_K:
     case core::GgmlType::kQ5_K:
     case core::GgmlType::kQ6_K:
-      if (K % ::gufo::quant::QuantizedBlockElements(a_type) != 0) {
+      if (K % ggml::QuantLayoutBlockElements(a_type) != 0) {
         std::abort();
       }
       LaunchQ8KBlockGEMV(A, a_type, x, y, M, K, stream);

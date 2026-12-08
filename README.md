@@ -6,9 +6,12 @@ Gemma 4 on Linux x86-64 / Strix Halo `gfx1151`:
 - Gemma 4 31B (Unsloth `UD-Q4_K_XL`, `UD-Q8_K_XL`)
 - Gemma 4 31B QAT (Q4_0)
 - Gemma 4 26B-A4B mixture of experts (`UD-Q4_K_XL`, `UD-Q6_K_XL`, `UD-Q8_K_XL`)
+- NVIDIA Nemotron 3.5 Bolt E4B (`UD-Q4_K_XL`; text only)
 
 with `gemma4-assistant` MTP drafting, prompt lookup, the BF16 vision sidecar,
-batched sessions, native tool calls and the shared serving cache.
+batched sessions, native tool calls and the shared serving cache. E4B runs
+text autoregressive decoding; vision, MTP and cross-request prefix reuse are
+not supported for it.
 
 Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 
@@ -29,8 +32,9 @@ with the GGUF file name when a model does not load.
 
 Benchmarks and quality reports are in the model cards:
 [26B-A4B](docs/models/gemma-4-26b-a4b/README.md),
-[31B](docs/models/gemma-4-31b/README.md) and
-[31B QAT](docs/models/gemma-4-31b-qat/README.md).
+[31B](docs/models/gemma-4-31b/README.md),
+[31B QAT](docs/models/gemma-4-31b-qat/README.md) and
+[Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.md).
 
 ## Validation
 
@@ -67,6 +71,15 @@ in the `pr` tier (two sessions, 32,768 context), 61 pass; `image-detail`
 cache and metrics suites pass at a 65,536 context, apart from
 `cache-pressure` (below).
 
+E4B, on Gufo `9050789a` (extension API 0.3.73, December 7, 2026), ROCm 10.2:
+the template, tokenizer, tensor-map, artifact, shared-forward and batched-decode
+tests pass. The shared executor matches the scalar CPU oracle with logit
+cosine 1.00000 on a 20-token history. The long-history logit check agrees with
+llama.cpp `aa16847d` on top-1 at 32/32 matched positions. Four concurrent
+requests produce 14.9% and 38.4% more output per second than llama.cpp at 2K
+and 12K, with exact greedy token parity against Gufo serial. The extension
+also builds and serves on the v0.35.0 flake pin. See the E4B card.
+
 ## Known limits
 
 - The functional suites `image-detail` (it assumes Qwen's image token counts)
@@ -90,6 +103,9 @@ cache and metrics suites pass at a 65,536 context, apart from
 - `cache-pressure` fails on `pressure_ui_title`: the side request embeds a
   chat that ends in "Reply with only ALPHA", and Gemma follows it instead of
   the request's own instruction.
+- E4B is text-only: it has no vision sidecar path, no MTP drafter and no
+  cross-request prefix reuse. Batched decode shares one forward across 2–8
+  sessions; each session keeps its own KV state.
 - In-place same-slot restore and batches of 256 cache transfers on one stream
   lease (instead of 16 with a lease each) are not upstream. Gufo's shared
   transfer-stream leases (v0.35.0) share native streams between leases; they
@@ -157,12 +173,14 @@ version for fixes on the same pin.
 Test and probe executables link Gufo's public implementation targets
 (`gufo_ext_core`, `gufo_ext_cache`, `gufo_ext_hip`). Model tests read
 `GUFO_GEMMA4_MODEL`, `GUFO_GEMMA4_MTP_MODEL` and `GUFO_GEMMA4_MMPROJ` and are
-skipped without them.
+skipped without them. The E4B tests in `e4b/tests/` and `tests/` use
+`GUFO_GEMMA4_GGUF`; host tests need no model.
 
 ## License
 
 The extension source is MIT licensed ([LICENSE](LICENSE)). Code copied from
 Gufo (`hip/ggml/`, `hip/half_gemm.*`, `mtp_sampling.hpp`, `prompt_lookup.hpp`,
-`vision/resize.*` and `DraftVocab` in `draft_vocab.hpp`; each names its
-source) keeps Gufo's MIT license ([LICENSES/gufo.txt](LICENSES/gufo.txt)). Gemma 4 weights
-are downloaded separately under their own license.
+`vision/resize.*`, `DraftVocab` in `draft_vocab.hpp`, and the `e4b/` renderer
+and reference code) keeps Gufo's MIT license
+([LICENSES/gufo.txt](LICENSES/gufo.txt)). Gemma 4 weights are downloaded
+separately under their own license.

@@ -366,6 +366,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
        .rows_per_chunk = kGlobalChunkRows});
   const auto& widths = model_->executor_->key_widths();
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      continue;
+    }
     for (const auto part : {ContinuationPart::kKey, ContinuationPart::kValue}) {
       const std::size_t row =
           std::size_t{part == ContinuationPart::kKey ? widths[l] : c.KvDim(l)} *

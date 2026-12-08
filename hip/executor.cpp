@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <gufo/ext/experimental/hip_utils.hpp>
@@ -35,7 +36,8 @@ std::size_t AlignUp(std::size_t n) {
 
 struct Layout {
   std::size_t tokens, logit_index, key_ends, x, h, q, k, v, attn, o, gate, up,
-      hsel, logits, partials, q8, act, wmma;
+      hsel, logits, partials, q8, act, wmma, ple, ple_bf16, ple_x_bf16,
+      ple_gate, ple_hidden;
   std::size_t x_half, moe_x_half, moe_sync, moe_h, moe_logits, moe_ids,
       moe_weights, moe_groups, moe_gu, moe_act, moe_out, moe_counts, moe_bounds,
       moe_cursors, moe_rows_token, moe_rows_slot, moe_tiles;
@@ -107,6 +109,14 @@ Layout Plan(const Config& c, const Config* draft, std::uint32_t vocab,
   l.act = take(std::size_t{rows} * c.ffn_size * f);
   l.hsel = take(std::size_t{logit_rows} * c.hidden_size * f);
   l.logits = take(std::size_t{logit_rows} * vocab * f);
+  if (c.HasPle()) {
+    l.ple = take(std::size_t{rows} * c.PleTotal() * f);
+    l.ple_bf16 = take(std::size_t{rows} * c.PleTotal() * sizeof(std::uint16_t));
+    l.ple_x_bf16 =
+        take(std::size_t{rows} * c.hidden_size * sizeof(std::uint16_t));
+    l.ple_gate = take(std::size_t{rows} * c.ple_dim * f);
+    l.ple_hidden = take(std::size_t{rows} * c.hidden_size * f);
+  }
   l.partials = take(partial_floats * f);
   l.wmma = take(WmmaGemvScratchBytes(static_cast<std::uint32_t>(max_cols)));
   const std::uint32_t q8_rows = std::max(rows, logit_rows);
@@ -207,6 +217,9 @@ std::size_t Executor::CacheBytes(const Config& c, std::uint32_t max_context,
                                  std::size_t draft_table_bytes) {
   std::size_t bytes = 0;
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      continue;
+    }
     const std::size_t slots =
         c.IsSliding(l) ? std::min(ring, max_context) : max_context;
     bytes += AlignUp(slots * key_widths[l] * sizeof(std::uint16_t)) +
@@ -228,6 +241,10 @@ std::vector<std::uint32_t> Executor::KeyWidths(const DeviceModel& model) {
   const Config& c = model.config();
   std::vector<std::uint32_t> widths(c.num_layers);
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      widths[l] = 0;
+      continue;
+    }
     // One projection feeds K and V: the cache keeps only the rotated key
     // dims; the others are the values scaled by k_norm.
     const std::uint32_t pairs = model.global_rope_pairs();
@@ -261,7 +278,7 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
         std::to_string(kMaxRouterHidden) + " and experts in groups of 8");
   }
   HIP_CHECK(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
-  if (model.config().HasExperts()) {
+  if (model.config().HasExperts() || model.config().HasPle()) {
     HIP_CHECK(hipStreamCreateWithFlags(&expert_stream_, hipStreamNonBlocking));
     HIP_CHECK(hipEventCreateWithFlags(&expert_fork_, hipEventDisableTiming));
     HIP_CHECK(hipEventCreateWithFlags(&expert_join_, hipEventDisableTiming));
@@ -287,6 +304,11 @@ Executor::Executor(const DeviceModel& model, std::uint32_t max_rows,
   act_ = reinterpret_cast<float*>(base + l.act);
   hsel_ = reinterpret_cast<float*>(base + l.hsel);
   logits_ = reinterpret_cast<float*>(base + l.logits);
+  ple_ = reinterpret_cast<float*>(base + l.ple);
+  ple_bf16_ = base + l.ple_bf16;
+  ple_x_bf16_ = base + l.ple_x_bf16;
+  ple_gate_ = reinterpret_cast<float*>(base + l.ple_gate);
+  ple_hidden_ = reinterpret_cast<float*>(base + l.ple_hidden);
   partials_ = reinterpret_cast<float*>(base + l.partials);
   q8_ = base + l.q8;
   wmma_ = base + l.wmma;
@@ -426,6 +448,12 @@ std::unique_ptr<KvCache> Executor::CreateCache(std::uint32_t max_context,
   }
   auto* at = static_cast<std::uint8_t*>(cache->allocation);
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (!c.HasOwnKv(l)) {
+      const std::uint32_t source = c.KvSource(l);
+      cache->k.push_back(cache->k[source]);
+      cache->v.push_back(cache->v[source]);
+      continue;
+    }
     const std::size_t slots =
         c.IsSliding(l) ? std::min(ring_, max_context) : max_context;
     const std::size_t bytes =
@@ -547,7 +575,8 @@ std::optional<ExpertFormat> DenseGemvFormat(core::GgmlType type,
 bool Executor::WmmaProjection(const DeviceTensor& w, std::uint32_t rows) const {
   return w.type != core::GgmlType::kF16 && rows >= 1 && rows <= kSplitRows &&
          rows <= kWmmaGemvRows && !DenseGemvFormat(w.type, w.cols) &&
-         w.cols >= 2048 && (model_.has_draft() || rows >= 6) &&
+         w.cols >= 2048 && !model_.config().HasPle() &&
+         (model_.has_draft() || rows >= 6) &&
          WmmaGemvSupports(w.type, w.rows, w.cols);
 }
 
@@ -622,7 +651,7 @@ void Executor::Project(const DeviceTensor& w, const float* x, const void* xq,
   if (w.grouped) {
     throw std::runtime_error("gemma4 grouped weights reached a row-order GEMV");
   }
-  if (rows > 1) {
+  if (rows > 1 || model_.config().HasPle()) {
     // Gemma's K-quant shapes lie outside the ggml dispatch's tuning; the
     // double-stage configuration is faster on them (the vocabulary head keeps
     // the default). Q4_0 keeps the default up to eight rows and takes the
@@ -730,7 +759,8 @@ void Executor::ProjectHalf(const DeviceTensor& w, const float* x,
 }
 
 bool Executor::DerivedKeys(std::uint32_t layer) const {
-  return key_widths_[layer] != model_.config().KvDim(layer);
+  return model_.config().HasOwnKv(layer) &&
+         key_widths_[layer] != model_.config().KvDim(layer);
 }
 
 void Executor::DeriveKeys(AttentionArgs& att, std::uint32_t layer) const {
@@ -754,7 +784,7 @@ void Executor::Forward(std::span<const Segment> segments,
                        std::span<const std::uint32_t> logit_rows,
                        std::span<const ImageRows> images) {
   const Config& c = model_.config();
-  const auto n = static_cast<std::uint32_t>(tokens.size());
+  std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   std::uint64_t total = 0;
   for (const Segment& s : segments) {
     if (s.rows == 0 || s.cache->ring != ring_ ||
@@ -797,6 +827,9 @@ void Executor::Forward(std::span<const Segment> segments,
   const std::uint32_t d = c.hidden_size;
   const float eps = c.rms_eps;
   const auto& layers = model_.layers();
+  bool prune_tail = c.HasPle() && segments.size() == 1 && n > 1 &&
+                    logit_rows.size() == 1 && logit_rows[0] + 1 == n;
+  std::vector<rocm::Executor::Segment> segs(segments.begin(), segments.end());
   HIP_CHECK(hipMemcpyAsync(tokens_, tokens.data(), n * sizeof(std::int32_t),
                            hipMemcpyHostToDevice, stream_));
   ggml::LaunchBatchedEmbeddingLookup(
@@ -804,6 +837,31 @@ void Executor::Forward(std::span<const Segment> segments,
       reinterpret_cast<const std::uint32_t*>(tokens_), x_, n, d, stream_);
   ScaleRmsNorm(x_, std::sqrt(static_cast<float>(d)), layers[0].attn_norm.f32(),
                h_, n, d, eps, stream_);
+  const bool has_ple = c.HasPle();
+  if (has_ple) {
+    const std::uint32_t ple_total = c.PleTotal();
+    ggml::LaunchBatchedEmbeddingLookup(
+        model_.ple_embd().data, model_.ple_embd().type,
+        reinterpret_cast<const std::uint32_t*>(tokens_), ple_, n, ple_total,
+        stream_);
+    Scale(ple_, std::sqrt(static_cast<float>(c.ple_dim)) / std::sqrt(2.0F),
+          ple_, std::size_t{n} * ple_total, stream_);
+    NarrowBF16(x_, ple_x_bf16_, std::size_t{n} * d, stream_);
+    const float alpha = 1.0F;
+    const float beta = 0.0F;
+    if (hipblasGemmEx(blas_, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                      static_cast<int>(ple_total), static_cast<int>(n),
+                      static_cast<int>(d), &alpha, model_.ple_proj().data,
+                      HIP_R_16BF, static_cast<int>(d),
+                      static_cast<const void*>(ple_x_bf16_), HIP_R_16BF,
+                      static_cast<int>(d), &beta, ple_bf16_, HIP_R_16BF,
+                      static_cast<int>(ple_total), HIPBLAS_COMPUTE_32F,
+                      HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
+      throw std::runtime_error("PLE projection failed");
+    }
+    PleMix(ple_, ple_bf16_, model_.ple_proj_norm().f32(), eps * d, n, ple_total,
+           c.ple_dim, stream_);
+  }
   // Image rows take their embeddings unscaled; each image's rows see all of
   // its keys in sliding layers.
   const std::uint32_t* key_ends = nullptr;
@@ -837,10 +895,10 @@ void Executor::Forward(std::span<const Segment> segments,
   // Prefill (rows past the small-batch width) quantizes activations for the
   // W8A8 GEMMs; the norms and GeGLU write that encoding directly. Binary16
   // prefill stages each input before its projections instead.
-  const bool prefill = n > kSplitRows && !half_prefill_;
+  bool prefill = n > kSplitRows && !half_prefill_;
   // Binary16 prefill: after the first layer's input, the norms, attention,
   // GeGLU and mixture write each projection input as binary16 themselves.
-  const bool half = n > kSplitRows && half_prefill_;
+  bool half = n > kSplitRows && half_prefill_;
   static_assert(kMaxGroupSlots == kSplitRows,
                 "binary16 prefill experts read the expert input the norm "
                 "writes past the grouped width");
@@ -872,12 +930,35 @@ void Executor::Forward(std::span<const Segment> segments,
     return fp32_input({&L.attn_qkv, &L.attn_q, &L.attn_k, &L.attn_v});
   };
   for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+    if (prune_tail && l == c.KvFromStart()) {
+      HIP_CHECK(hipMemcpyAsync(x_, x_ + std::size_t{n - 1} * d,
+                               d * sizeof(float), hipMemcpyDeviceToDevice,
+                               stream_));
+      if (c.HasPle()) {
+        HIP_CHECK(hipMemcpyAsync(ple_, ple_ + std::size_t{n - 1} * c.PleTotal(),
+                                 std::size_t{c.PleTotal()} * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream_));
+      }
+      segs[0].first_position += n - 1;
+      segs[0].rows = 1;
+      n = 1;
+      prefill = false;
+      half = false;
+      h_packed = false;
+      half_ready = false;
+      RmsNorm(x_, layers[l].attn_norm.f32(), h_, 1, d, eps, stream_);
+      prune_tail = false;
+    }
     const DeviceLayer& L = layers[l];
     const bool sliding = c.IsSliding(l);
+    const bool own_kv = c.HasOwnKv(l);
+    const std::uint32_t kv_source = c.KvSource(l);
     const std::uint32_t dim = c.HeadDim(l);
     // Layer l > 0 of a prefill reads the rows the previous layer's post-FFN
     // norm wrote (Q8_1 or binary16).
-    const void* hq = l == 0                    ? Quantize(h_, n, d)
+    // A PLE layer rewrites h_ after its FFN norm, so the previous layer's
+    // Q8 staging is stale; quantize the new row before every PLE projection.
+    const void* hq = l == 0 || c.HasPle()      ? Quantize(h_, n, d)
                      : half_ready              ? x_half_
                      : prefill && !qkv_fp32(L) ? q8_
                                                : Quantize(h_, n, d);
@@ -888,7 +969,7 @@ void Executor::Forward(std::span<const Segment> segments,
     // fused 12288-row launch of 96 eight-wave blocks walks at 180 GB/s against
     // 190 GB/s for the pair, MTP tg128 d0 31.41 -> 31.21 tok/s.
     const bool wmma_qkv =
-        n <= kSplitRows && (model_.has_draft() || n >= 6) &&
+        n <= kSplitRows && !has_ple && (model_.has_draft() || n >= 6) &&
         WmmaGemvSupports(L.attn_qkv.type, L.attn_qkv.rows, L.attn_qkv.cols);
     const bool separate_v =
         !L.attn_v.empty() && L.attn_qkv.rows == c.QDim(l) + c.KvDim(l);
@@ -899,7 +980,11 @@ void Executor::Forward(std::span<const Segment> segments,
     float* v_source = k_;
     // h_packed: the previous layer's norm left h_'s pack (width d); the
     // first WMMA projection over h_ packs it otherwise, for the rest.
-    if (qkv_stride != 0) {
+    if (!own_kv) {
+      // A shared tail layer only needs its query; K/V come from the source
+      // layer's cache and must not be rewritten here.
+      Project(L.attn_q, h_, hq, n, q_, h_packed);
+    } else if (qkv_stride != 0) {
       Project(L.attn_qkv, h_, hq, n, k_, h_packed);
       q_source = k_;
       k_source = k_ + c.QDim(l);
@@ -926,43 +1011,56 @@ void Executor::Forward(std::span<const Segment> segments,
         qkv_stride != 0 && !separate_v ? qkv_stride : c.KvDim(l);
     // At decode widths the attention merge packs its FP32 rows for a WMMA
     // output projection.
-    const WmmaPackOut attn_pack = prefill || half_only({&L.attn_output})
-                                      ? WmmaPackOut{}
-                                      : PackFor(L.attn_output, n);
+    const WmmaPackOut attn_pack =
+        prefill || c.HasPle() || half_only({&L.attn_output})
+            ? WmmaPackOut{}
+            : PackFor(L.attn_output, n);
     std::uint32_t row0 = 0;
-    for (const Segment& seg : segments) {
+    for (Segment& seg : segs) {
       KvCache& cache = *seg.cache;
-      QkvPostArgs post{};
-      post.q = q_source + row0 * q_row;
-      post.k = k_source + row0 * kv_row;
-      post.v = v_source + row0 * v_row;
-      post.row_stride = qkv_stride;
-      post.v_stride = separate_v ? 0 : qkv_stride;
-      post.q_out =
-          qkv_stride != 0 ? q_ + std::size_t{row0} * c.QDim(l) : nullptr;
-      post.q_norm = L.attn_q_norm.f32();
-      post.k_norm = L.attn_k_norm.f32();
-      post.theta_scale =
-          std::pow(c.RopeTheta(l), -2.0F / static_cast<float>(dim));
-      post.freq_factors = sliding ? nullptr : model_.rope_factors();
-      post.k_cache = cache.k[l];
-      post.v_cache = cache.v[l];
-      post.rows = seg.rows;
-      post.heads = c.num_heads;
-      post.kv_heads = c.kv_heads[l];
-      post.head_dim = dim;
-      post.first_position = seg.first_position;
-      post.ring = sliding ? cache.ring : 0;
-      post.eps = eps;
-      post.rotated_pairs = DerivedKeys(l) ? model_.global_rope_pairs() : 0;
-      post.siblings = seg.siblings;
-      post.spare_key = seg.first_position + seg.rows - seg.siblings;
-      QkvPost(post, stream_);
+      std::uint32_t siblings = 0;
+      std::uint32_t spare_key = 0;
+      if (own_kv) {
+        QkvPostArgs post{};
+        post.q = q_source + row0 * q_row;
+        post.k = k_source + row0 * kv_row;
+        post.v = v_source + row0 * v_row;
+        post.row_stride = qkv_stride;
+        post.v_stride = separate_v ? 0 : qkv_stride;
+        post.q_out =
+            qkv_stride != 0 ? q_ + std::size_t{row0} * c.QDim(l) : nullptr;
+        post.q_norm = L.attn_q_norm.f32();
+        post.k_norm = L.attn_k_norm.f32();
+        post.theta_scale =
+            std::pow(c.RopeTheta(l), -2.0F / static_cast<float>(dim));
+        post.freq_factors = sliding ? nullptr : model_.rope_factors();
+        post.k_cache = cache.k[l];
+        post.v_cache = cache.v[l];
+        post.rows = seg.rows;
+        post.heads = c.num_heads;
+        post.kv_heads = c.kv_heads[l];
+        post.head_dim = dim;
+        post.first_position = seg.first_position;
+        post.ring = sliding ? cache.ring : 0;
+        post.eps = eps;
+        post.rotated_pairs = DerivedKeys(l) ? model_.global_rope_pairs() : 0;
+        post.siblings = seg.siblings;
+        post.spare_key = seg.first_position + seg.rows - seg.siblings;
+        QkvPost(post, stream_);
+        siblings = post.siblings;
+        spare_key = post.spare_key;
+      } else {
+        QueryPost(q_ + std::size_t{row0} * c.QDim(l), L.attn_q_norm.f32(),
+                  std::pow(c.RopeTheta(l), -2.0F / static_cast<float>(dim)),
+                  sliding ? nullptr : model_.rope_factors(), seg.rows,
+                  c.num_heads, dim, seg.first_position, false, eps, nullptr, 0,
+                  stream_);
+      }
 
       AttentionArgs att{};
       att.q = q_ + std::size_t{row0} * c.QDim(l);
-      att.k_cache = cache.k[l];
-      att.v_cache = cache.v[l];
+      att.k_cache = cache.k[own_kv ? l : kv_source];
+      att.v_cache = cache.v[own_kv ? l : kv_source];
       att.out = half_only({&L.attn_output})
                     ? nullptr
                     : attn_ + std::size_t{row0} * c.QDim(l);
@@ -980,8 +1078,8 @@ void Executor::Forward(std::span<const Segment> segments,
       att.out_half =
           half ? static_cast<__half*>(x_half_) + std::size_t{row0} * c.QDim(l)
                : nullptr;
-      att.siblings = post.siblings;
-      att.spare_key = post.spare_key;
+      att.siblings = siblings;
+      att.spare_key = spare_key;
       att.pack = attn_pack;
       att.pack_row0 = row0;
       DeriveKeys(att, l);
@@ -1002,7 +1100,7 @@ void Executor::Forward(std::span<const Segment> segments,
         fp32_input({&L.ffn_gate_up, &L.ffn_gate, &L.ffn_up});
     // At decode widths the norm packs h_ for a WMMA [gate | up] (or gate).
     const WmmaPackOut ffn_pack =
-        prefill || dense_half_only
+        prefill || dense_half_only || c.HasPle()
             ? WmmaPackOut{}
             : PackFor(!L.ffn_gate_up.empty() ? L.ffn_gate_up : L.ffn_gate, n);
     PostAttentionNorm(o_, L.post_attn_norm.f32(), x_, L.ffn_norm.f32(),
@@ -1084,7 +1182,7 @@ void Executor::Forward(std::span<const Segment> segments,
     // its WMMA Q/K/V projections (the vocabulary head after the last layer
     // packs its gathered rows itself).
     WmmaPackOut next_pack{};
-    if (!last && !prefill) {
+    if (!last && !prefill && !c.HasPle()) {
       const DeviceLayer& N = layers[l + 1];
       if (WmmaProjection(N.attn_q, n) ||
           (!N.attn_qkv.empty() && WmmaProjection(N.attn_qkv, n))) {
@@ -1123,16 +1221,36 @@ void Executor::Forward(std::span<const Segment> segments,
       half_ready = finish.h_half != nullptr;
       next_h_packed = next_pack.hi != nullptr;
     } else {
-      // Binary16 prefill: the norm also writes the next layer's binary16
-      // input (and only that when every consumer reads binary16).
-      const bool next_half = half && !last;
-      PostFeedForwardNorm(
-          o_, L.post_ffn_norm.f32(), L.output_scale, x_, next,
-          next_half && qkv_half_only(layers[l + 1]) ? nullptr : h_, n, d, eps,
-          stream_, prefill && !last && !qkv_fp32(layers[l + 1]) ? q8_ : nullptr,
-          next_half ? x_half_ : nullptr, next_pack);
-      half_ready = next_half;
-      next_h_packed = next_pack.hi != nullptr;
+      if (has_ple) {
+        // PLE reads the post-FFN residual before the layer scale. Keep that
+        // intermediate in x_, fold the PLE branch in, then build the next
+        // layer's input norm from the scaled residual.
+        PostFeedForwardNorm(o_, L.post_ffn_norm.f32(), 1.0F, x_, nullptr,
+                            nullptr, n, d, eps, stream_);
+        Project(L.inp_gate, x_, Quantize(x_, n, d), n, ple_gate_);
+        GeluMulSlice(ple_gate_, ple_, static_cast<std::uint32_t>(c.PleTotal()),
+                     c.ple_dim, l * c.ple_dim, std::size_t{n} * c.ple_dim,
+                     stream_);
+        Project(L.ple_proj, ple_gate_, Quantize(ple_gate_, n, c.ple_dim), n,
+                ple_hidden_);
+        PleRes(x_, ple_hidden_, L.ple_post_norm.f32(), eps, L.output_scale, n,
+               d, stream_);
+        RmsNorm(x_, next, h_, n, d, eps, stream_);
+        half_ready = false;
+        next_h_packed = false;
+      } else {
+        // Binary16 prefill: the norm also writes the next layer's binary16
+        // input (and only that when every consumer reads binary16).
+        const bool next_half = half && !last;
+        PostFeedForwardNorm(
+            o_, L.post_ffn_norm.f32(), L.output_scale, x_, next,
+            next_half && qkv_half_only(layers[l + 1]) ? nullptr : h_, n, d, eps,
+            stream_,
+            prefill && !last && !qkv_fp32(layers[l + 1]) ? q8_ : nullptr,
+            next_half ? x_half_ : nullptr, next_pack);
+        half_ready = next_half;
+        next_h_packed = next_pack.hi != nullptr;
+      }
     }
     h_packed = next_h_packed;
     if (tap_sink_) {
@@ -1140,17 +1258,28 @@ void Executor::Forward(std::span<const Segment> segments,
     }
   }
 
-  const auto m = static_cast<std::uint32_t>(logit_rows.size());
+  const std::array<std::uint32_t, 1> compact_rows{0};
+  std::span<const std::uint32_t> out_rows = logit_rows;
+  const bool compacted =
+      n == 1 && logit_rows.size() == 1 && logit_rows[0] + 1 != n;
+  if (compacted) {
+    // CommitHidden still addresses rows in the original input.
+    HIP_CHECK(hipMemcpyAsync(h_ + std::size_t{logit_rows[0]} * d, h_,
+                             d * sizeof(float), hipMemcpyDeviceToDevice,
+                             stream_));
+    out_rows = compact_rows;
+  }
+  const auto m = static_cast<std::uint32_t>(out_rows.size());
   if (m == 0) {
     return;
   }
   bool contiguous = true;
   for (std::uint32_t i = 1; i < m; ++i) {
-    contiguous = contiguous && logit_rows[i] == logit_rows[0] + i;
+    contiguous = contiguous && out_rows[i] == out_rows[0] + i;
   }
-  const float* h_logits = h_ + std::size_t{logit_rows[0]} * d;
+  const float* h_logits = h_ + std::size_t{out_rows[0]} * d;
   if (!contiguous) {
-    HIP_CHECK(hipMemcpyAsync(logit_index_, logit_rows.data(),
+    HIP_CHECK(hipMemcpyAsync(logit_index_, out_rows.data(),
                              m * sizeof(std::uint32_t), hipMemcpyHostToDevice,
                              stream_));
     GatherRows(h_, logit_index_, hsel_, m, d, stream_);

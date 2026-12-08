@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "hip/gemv.hpp"
+#include "hip/ggml/quant_layout.hpp"
 #include "hip/kernels.hpp"
 #include "hip/moe.hpp"
 
@@ -232,6 +233,11 @@ struct Uploader {
     d.ffn_down = Copy(l.ffn_down);
     d.post_ffn_norm = Copy(l.post_ffn_norm);
     d.output_scale = l.output_scale;
+    if (!l.inp_gate.empty()) {
+      d.inp_gate = Copy(l.inp_gate);
+      d.ple_proj = Copy(l.ple_proj);
+      d.ple_post_norm = Copy(l.ple_post_norm);
+    }
     d.router = Copy(l.router);
     d.router_scale = Copy(l.router_scale);
     d.pre_ffn_norm_2 = Copy(l.pre_ffn_norm_2);
@@ -251,6 +257,7 @@ struct Uploader {
     Half(d.ffn_gate, l.ffn_gate.name);
     Half(d.ffn_up, l.ffn_up.name);
     Half(d.ffn_down, l.ffn_down.name);
+    Half(d.inp_gate, l.inp_gate.name);
     Half(d.gate_up_exps, l.gate_up_exps.name);
     Half(d.down_exps, l.down_exps.name);
     for (const DeviceTensor* t :
@@ -326,6 +333,11 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   m->token_embd_ = up.Copy(weights.token_embd);
   m->output_ = weights.TiedOutput() ? m->token_embd_ : up.Copy(weights.output);
   m->output_norm_ = up.Copy(weights.output_norm);
+  if (weights.config.HasPle()) {
+    m->ple_embd_ = up.Copy(weights.ple_embd);
+    m->ple_proj_ = up.Copy(weights.ple_proj);
+    m->ple_proj_norm_ = up.Copy(weights.ple_proj_norm);
+  }
   m->rope_factors_ = up.Floats(weights.rope_factors.values, "rope factors");
   {
     // A pair whose angle stays below 1e-12 rad at 2^24 positions rounds to
@@ -609,7 +621,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     }
     // Rows in `draft_order`, so a draft step can score a leading range.
     const std::size_t row_bytes =
-        quant::QuantizedRowBytes(head.type, head.cols);
+        ggml::QuantLayoutRowBytes(head.type, head.cols);
     if (draft_order.size() == head.rows && row_bytes != 0 &&
         row_bytes % 16 == 0) {
       const std::size_t size = row_bytes * head.rows;

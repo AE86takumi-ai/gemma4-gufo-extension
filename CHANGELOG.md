@@ -5,6 +5,20 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+### Features
+
+* **Nemotron 3.5 Bolt E4B:** the shared `gemma4` engine serves
+  `unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF` UD-Q4_K_XL as text. The shared
+  engine adds per-layer embeddings and KV-shared tail layers, prunes the
+  shared tail for non-output rows, and runs prefill attention and PLE on the
+  gfx1151 matrix cores. A scalar CPU oracle, the shared-forward contract,
+  tokenizer/template goldens and the batched-decode parity test run alongside
+  the existing operator checks; matched llama.cpp controls are in the E4B
+  model card. E4B accepts the `prompt`/`chat` sampling and thinking flags and
+  batches decode across 2–8 sessions; it rejects vision and speculative
+  decoding. The extension still builds on the v0.35.0 flake pin and current
+  Gufo.
+
 ## 0.2.2 (2026-11-23)
 
 Built on Gufo v0.35.0 (`0260e116`); needs extension API 0.3.20 or later.

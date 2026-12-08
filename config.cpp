@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include <cmath>
+#include <limits>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -197,9 +198,6 @@ Config ReadCommon(Reader& r) {
       return c;
     }
   }
-  if (r.U32("embedding_length_per_layer_input", false, 0) != 0) {
-    r.Fail("gemma4 per-layer embeddings are not supported");
-  }
   return c;
 }
 
@@ -236,8 +234,41 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
     return std::nullopt;
   }
   c.final_logit_softcap = r.F32("final_logit_softcapping", false, 0.0F);
-  if (r.U32("attention.shared_kv_layers", false, 0) != 0) {
-    r.Fail("gemma4 targets with shared KV layers are not supported");
+  c.ple_dim = r.U32("embedding_length_per_layer_input", false, 0);
+  if (c.ple_dim > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) /
+                      c.num_layers) {
+    r.Fail("gemma4 per-layer embedding width exceeds the GEMM dimension limit");
+  }
+  const auto shared_kv = r.U32("attention.shared_kv_layers", false, 0);
+  if (r.ok && shared_kv > 0) {
+    if (c.num_layers < 2 || shared_kv > c.num_layers - 2) {
+      r.Fail("gemma4 KV sharing must leave two own-KV layers");
+    } else {
+      c.kv_source.assign(c.num_layers, 0);
+      const std::uint32_t own = c.num_layers - shared_kv;
+      for (std::uint32_t l = 0; l < own; ++l) {
+        c.kv_source[l] = l;
+      }
+      for (std::uint32_t l = own; l < c.num_layers; ++l) {
+        const bool sliding = c.IsSliding(l);
+        std::uint32_t source = own;
+        for (std::uint32_t p = own; p-- > 0;) {
+          if (c.IsSliding(p) == sliding) {
+            source = p;
+            break;
+          }
+        }
+        if (source == own) {
+          r.Fail("gemma4 KV-sharing layer has no source of its kind");
+          break;
+        }
+        if (c.kv_heads[l] != c.kv_heads[source]) {
+          r.Fail("gemma4 KV-sharing layer must match its source head count");
+          break;
+        }
+        c.kv_source[l] = source;
+      }
+    }
   }
   c.num_experts = r.U32("expert_count", false, 0);
   if (r.ok && c.num_experts != 0) {
@@ -286,6 +317,9 @@ std::optional<Config> Config::DraftFromGguf(const core::GgufReader& gguf,
   Config c = ReadCommon(r);
   if (!r.ok) {
     return std::nullopt;
+  }
+  if (r.U32("embedding_length_per_layer_input", false, 0) != 0) {
+    r.Fail("gemma4-assistant per-layer embeddings are not supported");
   }
   c.target_hidden_size = r.U32("embedding_length_out");
   c.shared_kv_layers = r.U32("attention.shared_kv_layers");

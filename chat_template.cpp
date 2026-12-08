@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "nemotron_chat.hpp"
+
 namespace gufo::models::gemma4 {
 namespace {
 
@@ -681,7 +683,16 @@ ChatOptions ResolveChatOptions(const ReasoningOptions& reasoning) {
 }
 
 bool ChatTemplate::ValidateGgufTemplate(const core::GgufReader& reader,
-                                        std::string* error_msg) {
+                                        std::string* error_msg, bool nemotron) {
+  if (nemotron) {
+    if (nemotron::TemplateMatchesArtifact(reader)) {
+      return true;
+    }
+    if (error_msg != nullptr) {
+      *error_msg = "unqualified Nemotron 3.5 Bolt E4B chat template";
+    }
+    return false;
+  }
   const auto source = reader.GetMetadataString("tokenizer.chat_template");
   if (!source) {
     if (error_msg != nullptr) {
@@ -965,6 +976,23 @@ std::optional<RenderedPrompt> ChatTemplate::Render(
   }
   rendered.text = std::move(out);
   rendered.content_spans = std::move(spans);
+  return rendered;
+}
+
+std::optional<RenderedPrompt> ChatTemplate::RenderNemotron(
+    std::span<const ext::ChatMessage> messages,
+    std::span<const ext::ChatTool> tools, const ChatOptions& options,
+    std::string* error_msg) {
+  RenderedPrompt rendered;
+  auto text = nemotron::RenderChat(
+      messages, tools, options.enable_thinking, options.preserve_thinking,
+      options.add_generation_prompt, error_msg, &rendered.content_spans);
+  if (!text) {
+    return std::nullopt;
+  }
+  rendered.text = std::move(*text);
+  rendered.generation_prompt_offset = rendered.text.size();
+  rendered.stable_prefix_offset = rendered.text.size();
   return rendered;
 }
 

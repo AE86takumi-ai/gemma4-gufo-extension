@@ -49,6 +49,10 @@ struct LayerWeights {
   TensorRef ffn_down;        ///< [ffn -> hidden]
   TensorRef post_ffn_norm;   ///< [hidden]
   float output_scale{1.0F};  ///< layer_output_scale, applied to the residual.
+  // Per-layer embeddings (E4B); empty on 31B and 26B-A4B.
+  TensorRef inp_gate;       ///< [hidden -> ple_dim] PLE gate projection
+  TensorRef ple_proj;       ///< [ple_dim -> hidden] PLE output projection
+  TensorRef ple_post_norm;  ///< [hidden] PLE output norm
 
   // Routed experts (26B-A4B), run beside the dense MLP above; empty on dense
   // targets and drafts.
@@ -75,6 +79,10 @@ struct ModelWeights {
   TensorRef output;       ///< LM head; the token embedding when tied.
   TensorRef output_norm;  ///< [hidden]
   RopeFactors rope_factors;
+  // Per-layer embeddings (E4B); empty otherwise.
+  TensorRef ple_embd;       ///< [ple_total -> vocab]
+  TensorRef ple_proj;       ///< [hidden -> ple_total]
+  TensorRef ple_proj_norm;  ///< [ple_dim]
   std::uint32_t vocab_size{0};
   std::vector<LayerWeights> layers;
 

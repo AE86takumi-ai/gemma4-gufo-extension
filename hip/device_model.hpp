@@ -39,6 +39,7 @@ struct DeviceLayer {
   DeviceTensor attn_norm, attn_q, attn_k, attn_v, attn_q_norm, attn_k_norm,
       attn_output, post_attn_norm, ffn_norm, ffn_gate, ffn_up, ffn_down,
       post_ffn_norm;
+  DeviceTensor inp_gate, ple_proj, ple_post_norm;
   float output_scale{1.0F};
   /// attn_q, attn_k (and attn_v) stored back to back when they share a
   /// format: one projection whose rows are [q | k | v], with the separate
@@ -88,6 +89,15 @@ public:
   [[nodiscard]] const DeviceTensor& output_norm() const noexcept {
     return output_norm_;
   }
+  [[nodiscard]] const DeviceTensor& ple_embd() const noexcept {
+    return ple_embd_;
+  }
+  [[nodiscard]] const DeviceTensor& ple_proj() const noexcept {
+    return ple_proj_;
+  }
+  [[nodiscard]] const DeviceTensor& ple_proj_norm() const noexcept {
+    return ple_proj_norm_;
+  }
   /// Global-layer rope divisors, [head_dim_global / 2] on the device.
   [[nodiscard]] const float* rope_factors() const noexcept {
     return rope_factors_;
@@ -136,6 +146,7 @@ private:
   Config config_;
   std::uint32_t vocab_{0};
   DeviceTensor token_embd_, output_, output_norm_;
+  DeviceTensor ple_embd_, ple_proj_, ple_proj_norm_;
   float* rope_factors_{nullptr};
   std::uint32_t global_rope_pairs_{0};
   std::vector<DeviceLayer> layers_;

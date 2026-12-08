@@ -20,6 +20,22 @@ void ScaleRmsNorm(float* x, float scale, const float* weight, float* h,
 void RmsNorm(const float* x, const float* weight, float* y, std::uint32_t rows,
              std::uint32_t dim, float eps, hipStream_t stream);
 
+/// out = bfloat16(x), round to nearest (the PLE projection's precision).
+void NarrowBF16(const float* x, void* out, std::size_t n, hipStream_t stream);
+
+/// Per-layer embeddings: gated = gelu(inp_gate * x) * ple slice, then
+/// x = (x + ple_proj(gated)) * out_scale with the PLE post norm.
+void GeluMulSlice(float* gated, const float* ple, std::uint32_t ple_total,
+                  std::uint32_t ple_dim, std::uint32_t offset, std::size_t n,
+                  hipStream_t stream);
+void PleRes(float* x, const float* p, const float* weight, float eps,
+            float out_scale, std::uint32_t rows, std::uint32_t cols,
+            hipStream_t stream);
+/// Folds the RMS-normalized PLE projection into the raw PLE rows.
+void PleMix(float* ple, const void* projected, const float* proj_norm,
+            float proj_eps, std::uint32_t rows, std::uint32_t ple_total,
+            std::uint32_t ple_dim, hipStream_t stream);
+
 /// Per-head attention input post-processing for `rows` consecutive positions
 /// starting at `first_position`:
 ///   Q = rope(rms(q) * q_norm) in place (FP32);
@@ -180,6 +196,11 @@ void PostFeedForwardNorm(const float* f, const float* post_norm, float scale,
                          std::uint32_t rows, std::uint32_t dim, float eps,
                          hipStream_t stream, void* q8 = nullptr,
                          void* h_half = nullptr, const WmmaPackOut& pack = {});
+void PostFeedForwardNorm(const float* f, const float* post_norm, float scale,
+                         float* x, const float* next_norm, float* h,
+                         std::uint32_t rows, std::uint32_t dim, float eps,
+                         hipStream_t stream, void* q8, void* h_half,
+                         const WmmaPackOut& pack, const float* ple);
 
 /// out = gelu_tanh(gate) * up, elementwise over `count` values.
 void GeGlu(const float* gate, const float* up, float* out, std::size_t count,

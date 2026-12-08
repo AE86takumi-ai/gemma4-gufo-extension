@@ -26,6 +26,7 @@
 
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
+#include "e4b/chat_template.hpp"
 #include "engine.hpp"
 #include "provider_options.hpp"
 #include "text_contract.hpp"
@@ -40,6 +41,7 @@ using ext::TextRunnerToken;
 // Each Gemma 4 request owns its KV cache (global rows plus the sliding-window
 // ring) and its snapshots; forwards of different requests are serialized.
 constexpr std::string_view kStateAbi = "gemma4-rocm-session-v1";
+constexpr std::size_t kPrefillPassTokens = 512;
 
 TokenId EngineToken(TextRunnerToken token) {
   if (token >
@@ -66,7 +68,7 @@ bool IsSha256Hex(std::string_view value) {
 std::vector<std::uint8_t> CompatibilityIdentity(
     std::string_view artifact_fingerprint, std::string_view mtp_fingerprint,
     bool has_mtp, std::uint32_t max_context, std::uint32_t draft_tokens,
-    std::uint32_t ring) {
+    std::uint32_t ring, bool nemotron) {
   if (!IsSha256Hex(artifact_fingerprint) ||
       (has_mtp && !IsSha256Hex(mtp_fingerprint))) {
     throw std::invalid_argument(
@@ -78,9 +80,13 @@ std::vector<std::uint8_t> CompatibilityIdentity(
            << "artifact_id=" << core::kGgufIdentityScheme << ':'
            << artifact_fingerprint << '\n'
            << "tokenizer=embedded-in-artifact\n"
-           << "chat_template=" << ChatTemplate::TemplateId() << '\n'
+           << "chat_template="
+           << (nemotron ? "nemotron-3.5-bolt-e4b" : ChatTemplate::TemplateId())
+           << '\n'
            << "chat_template_reference_sha256="
-           << ChatTemplate::UnslothTemplateSha256() << '\n'
+           << (nemotron ? e4b::kArtifactTemplateSha256
+                        : ChatTemplate::UnslothTemplateSha256())
+           << '\n'
            << "state_abi=" << kStateAbi << '\n'
            << "payload_layout=gemma4-rocm-session-snapshot-v"
            << Session::kSnapshotPayloadVersion << '\n'
@@ -183,7 +189,7 @@ public:
     if (!artifact_fingerprint.empty()) {
       component_identity_ = CompatibilityIdentity(
           artifact_fingerprint, mtp_fingerprint, model_->HasMtp(), max_context_,
-          model_->DraftTokens(), ring);
+          model_->DraftTokens(), ring, model_->config().HasPle());
     } else {
       // Without artifact fingerprints checkpoints stay in this process.
       std::ostringstream identity;
@@ -191,7 +197,11 @@ public:
                << "model_instance=" << model_.get() << '\n'
                << "context_tokens=" << max_context_ << '\n'
                << "mtp=" << model_->HasMtp() << '\n'
-               << "draft_max_tokens=" << model_->DraftTokens() << '\n';
+               << "draft_max_tokens=" << model_->DraftTokens() << '\n'
+               << "chat_template="
+               << (model_->config().HasPle() ? "nemotron-3.5-bolt-e4b"
+                                             : ChatTemplate::TemplateId())
+               << '\n';
       const auto canonical = identity.str();
       component_identity_.assign(canonical.begin(), canonical.end());
     }
@@ -215,9 +225,9 @@ public:
   // adapter gathers on its own stream), so leases share sessions + 1 native
   // streams instead of each owning one of 64.
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
-  CreateComponentCacheResourcesForSessions(cache::ResourceLedger& ledger,
-                                           std::size_t,
-                                           std::size_t sessions) const override {
+  CreateComponentCacheResourcesForSessions(
+      cache::ResourceLedger& ledger, std::size_t,
+      std::size_t sessions) const override {
     auto hooks = CacheHooks();
     const auto plan = hip::PlanComponentTransfers(sessions);
     hooks.transfer_streams = plan.native_streams;
@@ -271,7 +281,7 @@ public:
                 .multi_token_decode = model_->HasMtp(),
                 .batched_multi_token_decode = model_->HasMtp(),
                 .batched_multi_token_decode_max_width = 8,
-                .prefix_reuse = true,
+                .prefix_reuse = !model_->config().HasPle(),
                 .in_pass_checkpoint = true,
             },
         .sampling_defaults = SamplingDefaults(),
@@ -281,7 +291,8 @@ public:
         // eight sessions one forward serves.
         .scheduling =
             ext::TextSchedulingProfile{
-                .pass_tokens = std::min<std::size_t>(max_context_, 512),
+                .pass_tokens =
+                    std::min<std::size_t>(max_context_, kPrefillPassTokens),
                 .max_layer_groups = 1,
                 .max_yield_decode_width = 8,
             },
@@ -371,8 +382,12 @@ public:
       return PrepareImagePrompt(request);
     }
     std::string error;
-    const auto rendered = ChatTemplate::Render(request.messages, Tools(request),
-                                               Options(request), &error);
+    const auto rendered =
+        model_->config().HasPle()
+            ? ChatTemplate::RenderNemotron(request.messages, Tools(request),
+                                           Options(request), &error)
+            : ChatTemplate::Render(request.messages, Tools(request),
+                                   Options(request), &error);
     if (!rendered) {
       throw std::invalid_argument("Gemma 4 chat template: " + error);
     }
@@ -446,7 +461,11 @@ public:
     // After a tool response the prompt already opened the thought channel.
     std::string error;
     const auto rendered =
-        ChatTemplate::Render(request.messages, Tools(request), options, &error);
+        model_->config().HasPle()
+            ? ChatTemplate::RenderNemotron(request.messages, Tools(request),
+                                           options, &error)
+            : ChatTemplate::Render(request.messages, Tools(request), options,
+                                   &error);
     if (rendered && rendered->text.ends_with(kThoughtStart)) {
       return ext::InitialOutputState::kReasoning;
     }
@@ -760,7 +779,11 @@ private:
     // are those of one Extend over the prompt.
     const std::size_t remaining = prompt.size() - offset;
     const std::size_t chunk = model_->options().prefill_chunk;
-    if (remaining > chunk + rocm::kSplitRows) {
+    if (model_->config().HasPle()) {
+      // Prefill each E4B history in the same passes with or without peers.
+      // Changing pass boundaries can change the rounding of its cached KV.
+      max_input_tokens = std::min(max_input_tokens, kPrefillPassTokens);
+    } else if (remaining > chunk + rocm::kSplitRows) {
       max_input_tokens = std::min(max_input_tokens, chunk);
     }
     std::size_t end = offset + std::min(max_input_tokens, remaining);
@@ -985,13 +1008,20 @@ std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
     return nullptr;
   }
   std::shared_ptr<vision::Encoder> vision;
-  try {
-    vision =
-        vision::Encoder::Open(options.model_path, options.vision_model_path,
-                              model->config().hidden_size);
-  } catch (const std::exception& e) {
-    SetError(error, std::string("Gemma 4 vision sidecar: ") + e.what());
-    return nullptr;
+  if (model->config().HasPle()) {
+    if (!options.vision_model_path.empty()) {
+      SetError(error, "Nemotron 3.5 Bolt E4B does not support vision");
+      return nullptr;
+    }
+  } else {
+    try {
+      vision =
+          vision::Encoder::Open(options.model_path, options.vision_model_path,
+                                model->config().hidden_size);
+    } catch (const std::exception& e) {
+      SetError(error, std::string("Gemma 4 vision sidecar: ") + e.what());
+      return nullptr;
+    }
   }
   std::uint32_t max_context = options.max_context;
   if (max_context == 0) {

@@ -39,6 +39,8 @@ struct Format {
       return {256, 176};
     case GgmlType::kQ6_K:
       return {256, 210};
+    case GgmlType::kIQ4_NL:
+      return {32, 18};
     default:
       return {0, 0};
   }
@@ -54,6 +56,9 @@ constexpr std::initializer_list<GgmlType> kProjection = {
 constexpr std::initializer_list<GgmlType> kEmbedding = {
     GgmlType::kBF16, GgmlType::kQ8_0, GgmlType::kQ4_0,
     GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K};
+constexpr std::initializer_list<GgmlType> kPleEmbedding = {
+    GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32, GgmlType::kQ8_0,
+    GgmlType::kIQ4_NL};
 constexpr std::initializer_list<GgmlType> kVector = {GgmlType::kF32};
 /// Routed expert formats with decode, verification and prefill kernels: the
 /// fused gate/up projection reduces over the hidden width, the down
@@ -208,6 +213,15 @@ struct Binder {
     } else if (reader.FindTensor(p + "ffn_gate_inp.weight") != nullptr) {
       Fail("layer " + std::to_string(l) + " carries experts in a dense model");
     }
+    if (c.HasPle()) {
+      w.inp_gate = Get(p + "inp_gate.weight", hidden, c.ple_dim, kProjection);
+      w.ple_proj = Get(p + "proj.weight", c.ple_dim, hidden, kProjection);
+      w.ple_post_norm = Get(p + "post_norm.weight", hidden, 1, kVector);
+    } else if (reader.FindTensor(p + "inp_gate.weight") != nullptr) {
+      Fail("layer " + std::to_string(l) +
+           " carries PLE weights in a model "
+           "without per-layer embeddings");
+    }
     return w;
   }
 
@@ -276,6 +290,17 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   }
   w.output_norm = b.Get("output_norm.weight", c.hidden_size, 1, kVector);
   w.rope_factors = b.Factors(c);
+  if (c.HasPle()) {
+    w.ple_embd = b.Get("per_layer_token_embd.weight", c.PleTotal(), vocab,
+                       kPleEmbedding);
+    // The shared executor passes these weights directly to a BF16 GEMM.
+    w.ple_proj = b.Get("per_layer_model_proj.weight", c.hidden_size,
+                       c.PleTotal(), {GgmlType::kBF16});
+    w.ple_proj_norm =
+        b.Get("per_layer_proj_norm.weight", c.ple_dim, 1, kVector);
+  } else if (reader.FindTensor("per_layer_token_embd.weight") != nullptr) {
+    b.Fail("per-layer embedding tensors require embedding_length_per_layer");
+  }
   for (std::uint32_t l = 0; b.ok && l < c.num_layers; ++l) {
     w.layers.push_back(b.Layer(c, l, true));
     // A missing V projection means V is the unnormalized K projection; that

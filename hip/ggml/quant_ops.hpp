@@ -82,6 +82,19 @@ struct Q4_0Block {
 };
 static_assert(sizeof(Q4_0Block) == 18, "block_q4_0 must be 18 bytes");
 
+// block_iq4_nl layout ({half d; uint8 qs[16];}, 18 bytes, QK=32), with the
+// non-linear 4-bit codebook below.
+constexpr std::size_t kIq4NlBlockSize = 32;
+
+struct Iq4NlBlock {
+  __half d;
+  std::uint8_t qs[16];
+};
+static_assert(sizeof(Iq4NlBlock) == 18, "block_iq4_nl must be 18 bytes");
+
+constexpr std::int8_t kIq4NlValues[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
 // opt-r2-q8_0: type-aware quant block geometry helpers so RowDot can own the
 // per-type row stride (bytes per block and elements per block).
 __device__ inline std::size_t QuantBlockBytes(core::GgmlType t) {
@@ -96,6 +109,8 @@ __device__ inline std::size_t QuantBlockBytes(core::GgmlType t) {
       return sizeof(Q4KBlock);
     case core::GgmlType::kQ4_0:
       return sizeof(Q4_0Block);
+    case core::GgmlType::kIQ4_NL:
+      return sizeof(Iq4NlBlock);
     default:
       return 0;
   }
@@ -113,6 +128,8 @@ __device__ inline std::size_t QuantBlockQK(core::GgmlType t) {
       return kQ4KBlockSize;
     case core::GgmlType::kQ4_0:
       return kQ4_0BlockSize;
+    case core::GgmlType::kIQ4_NL:
+      return kIq4NlBlockSize;
     default:
       return 0;
   }
@@ -304,6 +321,17 @@ __device__ inline void DecodeQuantSub16(core::GgmlType type,
       out.scale = __half2float(blk.d);
       return;
     }
+    case core::GgmlType::kIQ4_NL: {
+      const auto& blk = static_cast<const Iq4NlBlock*>(row)[sub16 / 2];
+      const unsigned shift = 4U * static_cast<unsigned>(sub16 % 2);
+#pragma unroll
+      for (int j = 0; j < 16; ++j) {
+        const unsigned code = (blk.qs[j] >> shift) & 0x0FU;
+        out.q[j] = kIq4NlValues[code];
+      }
+      out.scale = __half2float(blk.d);
+      return;
+    }
     default:
       break;
   }
@@ -335,7 +363,8 @@ __device__ inline float QuantBlockElement(core::GgmlType type,
 /// hand-rolled per-type branches in QuantWarpBlockDot.
 __device__ inline bool IsSub16DecodedQuant(core::GgmlType t) noexcept {
   return t == core::GgmlType::kQ4_K || t == core::GgmlType::kQ5_K ||
-         t == core::GgmlType::kQ6_K || t == core::GgmlType::kQ4_0;
+         t == core::GgmlType::kQ6_K || t == core::GgmlType::kQ4_0 ||
+         t == core::GgmlType::kIQ4_NL;
 }
 
 /// Template argument of QuantWarpSub16Dot meaning "decode the runtime type".

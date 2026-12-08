@@ -2,6 +2,8 @@
 # mixture-of-experts `gemma4` targets, the `gemma4-assistant` MTP drafter and
 # the vision sidecar.
 
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+
 # Host side: configuration, tokenizer, chat template, tool syntax, draft
 # policy, vision prompt and weight maps, artifact probe and registration.
 gufo_extension_target(
@@ -13,10 +15,12 @@ gufo_extension_target(
     draft_policy.cpp
     draft_vocab.cpp
     extension.cpp
+    nemotron_chat.cpp
     probe.cpp
     text_contract.cpp
     tokenizer.cpp
     tool_syntax.cpp
+    e4b/chat_template.cpp
     vision/prompt.cpp
     vision/resize.cpp
     vision/weights.cpp
@@ -25,6 +29,7 @@ gufo_extension_target(
     gufo_ext_runtime
     gufo_ext_core
     ICU::uc
+    OpenSSL::Crypto
     Threads::Threads
 )
 
@@ -56,6 +61,7 @@ gufo_extension_target(
     gufo_ext_cache
     gufo_ext_hip
     roc::hipblas
+    OpenSSL::Crypto
     Threads::Threads
 )
 
@@ -154,6 +160,42 @@ if(TARGET gufo_gemma4_reference)
   target_link_libraries(gufo_gemma4_reference PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
+# Nemotron 3.5 Bolt E4B reference contracts. The model itself runs on the
+# shared `gemma4` engine above; this target keeps the scalar oracle's tensor
+# map and the pinned template tests independent of the serving path.
+gufo_extension_target(
+  NAME gufo_gemma4_e4b
+  SOURCES
+    e4b/config.cpp
+    e4b/weights.cpp
+  LINK_LIBRARIES
+    gufo_gemma4
+    gufo_ext_runtime
+    gufo_ext_core
+)
+
+if(TARGET gufo_gemma4_e4b)
+  target_include_directories(gufo_gemma4_e4b PUBLIC
+    ${GUFO_EXTENSION_BUILD_ROOT}
+  )
+endif()
+
+# Scalar E4B graph oracle: correctness reference for the HIP executor, not
+# shipped. It decodes every weight on the fly, so it keeps -O2.
+gufo_extension_target(
+  NAME gufo_gemma4_e4b_reference
+  SOURCES
+    e4b/cpu_forward.cpp
+  LINK_LIBRARIES
+    gufo_gemma4_e4b
+    gufo_ext_runtime
+    gufo_ext_core
+)
+
+if(TARGET gufo_gemma4_e4b_reference)
+  target_compile_options(gufo_gemma4_e4b_reference PRIVATE -O2)
+endif()
+
 # Tests. Host contracts need no model; model-backed checks read the GGUF named
 # by GUFO_GEMMA4_MODEL (with GUFO_GEMMA4_MTP_MODEL, GUFO_GEMMA4_MMPROJ) and
 # skip (77) without it. `gemma4_tests` builds every test binary, so ctest
@@ -226,6 +268,42 @@ _gemma4_test(vision_encoder "hip;gpu;gfx1151;vision;external-model" MODEL
 _gemma4_test(vision_session "hip;gpu;gfx1151;vision;external-model;slow" MODEL
   SOURCES tests/vision_session_test.cpp
   LINK_LIBRARIES gufo_gemma4_hip gufo_gemma4 gufo_ext_hip)
+# Nemotron 3.5 Bolt E4B: the shared Gemma 4 engine owns the model; these
+# checks pin its template, reference tensor map and artifact contract.
+_gemma4_test(e4b_chat_template "cpu;gemma4;e4b;chat_template"
+  SOURCES e4b/tests/chat_template_test.cpp
+  LINK_LIBRARIES gufo_gemma4 gufo_gemma4_e4b)
+if(TARGET gemma4_e4b_chat_template_test)
+  target_compile_definitions(gemma4_e4b_chat_template_test PRIVATE
+    GUFO_GEMMA4_CHAT_GOLDENS="${GUFO_EXTENSION_BUILD_ROOT}/e4b/tests/fixtures/chat_template_goldens.json")
+endif()
+_gemma4_test(e4b_tokenizer_goldens "cpu;gemma4;e4b;tokenization;external-model"
+  SOURCES tests/e4b_tokenizer_goldens_test.cpp
+  LINK_LIBRARIES gufo_gemma4)
+if(TARGET gemma4_e4b_tokenizer_goldens_test)
+  target_compile_definitions(gemma4_e4b_tokenizer_goldens_test PRIVATE
+    GUFO_GEMMA4_TOKENIZE_GOLDENS="${GUFO_EXTENSION_BUILD_ROOT}/e4b/tests/fixtures/llama_tokenize_goldens.json")
+endif()
+_gemma4_test(e4b_weights "cpu;gemma4;e4b;weights"
+  SOURCES e4b/tests/weights_test.cpp
+  LINK_LIBRARIES gufo_gemma4_e4b)
+if(TARGET gemma4_e4b_weights_test)
+  target_compile_definitions(gemma4_e4b_weights_test PRIVATE
+    GUFO_GEMMA4_TINY_GGUF="${GUFO_EXTENSION_BUILD_ROOT}/e4b/tests/fixtures/gemma4-tiny-f32.gguf")
+endif()
+_gemma4_test(e4b_artifact "cpu;gemma4;e4b;external-model"
+  SOURCES e4b/tests/artifact_test.cpp
+  LINK_LIBRARIES gufo_gemma4_e4b)
+
+_gemma4_test(batched_decode "hip;gpu;gfx1151;gemma4;e4b;external-model;slow" MODEL
+  SOURCES tests/batched_decode_test.cpp
+  LINK_LIBRARIES gufo_gemma4_hip gufo_gemma4 gufo_ext_hip)
+
+_gemma4_test(shared_e4b_forward "hip;gpu;gfx1151;gemma4;e4b;external-model;slow" MODEL
+  SOURCES tests/shared_e4b_forward_test.cpp
+  LINK_LIBRARIES gufo_gemma4_hip gufo_gemma4_e4b_reference gufo_gemma4
+    gufo_ext_hip)
+
 # The oracle-backed checks run unoptimized references; -O2 as for the oracle.
 set_source_files_properties(
   "${GUFO_EXTENSION_BUILD_ROOT}/tests/target_test.cpp"
