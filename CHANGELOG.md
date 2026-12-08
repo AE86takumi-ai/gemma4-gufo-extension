@@ -16,8 +16,8 @@ Notable user-facing changes are recorded here. Versions follow `version` in
   the existing operator checks; matched llama.cpp controls are in the E4B
   model card. E4B accepts the `prompt`/`chat` sampling and thinking flags and
   batches decode across 2–8 sessions; it rejects vision and speculative
-  decoding. The extension still builds on the v0.35.0 flake pin and current
-  Gufo.
+  decoding. The extension builds on the v0.40.0 flake pin and current Gufo;
+  v0.35.0 remains compatible.
 
 ## 0.2.2 (2026-11-23)
 

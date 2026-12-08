@@ -78,7 +78,8 @@ cosine 1.00000 on a 20-token history. The long-history logit check agrees with
 llama.cpp `aa16847d` on top-1 at 32/32 matched positions. Four concurrent
 requests produce 14.9% and 38.4% more output per second than llama.cpp at 2K
 and 12K, with exact greedy token parity against Gufo serial. The extension
-also builds and serves on the v0.35.0 flake pin. See the E4B card.
+also builds and serves on the v0.40.0 flake pin; v0.35.0 remains compatible.
+See the E4B card.
 
 ## Known limits
 
